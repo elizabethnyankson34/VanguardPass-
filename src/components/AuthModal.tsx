@@ -186,7 +186,7 @@ export function AuthModal({ isOpen, initialMode = 'login', onClose }: AuthModalP
               mode === 'login' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Password
+            Login
           </button>
           <button
             type="button"
@@ -204,7 +204,7 @@ export function AuthModal({ isOpen, initialMode = 'login', onClose }: AuthModalP
               mode === 'register' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Register
+            Create
           </button>
         </div>
 
@@ -260,6 +260,7 @@ export function AuthModal({ isOpen, initialMode = 'login', onClose }: AuthModalP
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@organization.com"
+                autoComplete="email"
                 disabled={(mode === 'otp' && otpSent) || (mode === 'register' && signupNeedsOtp)}
                 required
                 className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-sm text-slate-900 disabled:bg-slate-50 disabled:text-slate-500 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
@@ -276,10 +277,11 @@ export function AuthModal({ isOpen, initialMode = 'login', onClose }: AuthModalP
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={mode === 'register' ? 'Minimum 10 characters' : 'Enter password'}
+                  placeholder={mode === 'register' ? 'Minimum 10 characters' : '••••••••••••'}
+                  autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
                   required
                   minLength={mode === 'register' ? 10 : 6}
-                  className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-sm text-slate-900 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
+                  className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-sm text-slate-900 tracking-widest focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
                 />
               </div>
             </div>
