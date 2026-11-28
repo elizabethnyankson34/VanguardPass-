@@ -1,0 +1,23 @@
+name: vanguard_pass_mobile
+description: VanguardPass Secure Ticket Booking Mobile App (Android & iOS) connected to Supabase Auth, TOTP MFA, and PostgreSQL RLS.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  supabase_flutter: ^2.8.0
+  qr_flutter: ^4.1.0
+  flutter_secure_storage: ^9.2.2
+  intl: ^0.19.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true

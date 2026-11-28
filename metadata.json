@@ -1,0 +1,6 @@
+{
+  "name": "VanguardPass",
+  "description": "Secure Ticket Booking System with Supabase Auth TOTP 2FA, Argon2id Salting & Peppering Lab, RBAC, Immutable Audit Logging, and Encrypted Backup & Restore Points.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
