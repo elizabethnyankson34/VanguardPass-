@@ -16,61 +16,11 @@ let activeSupabaseUrl = normalizeSupabaseUrl(import.meta.env.VITE_SUPABASE_URL |
 let activeSupabaseAnonKey = cleanEnvValue(import.meta.env.VITE_SUPABASE_ANON_KEY || '');
 let preferSameOriginProxy = false;
 
-function buildResilientFetch(baseUrl: string): typeof fetch {
+function buildResilientFetch(_baseUrl: string): typeof fetch {
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const targetStr =
-      typeof input === 'string'
-        ? input
-        : input instanceof URL
-        ? input.toString()
-        : input.url;
-
-    const toProxyUrl = (): string | null => {
-      try {
-        const parsed = new URL(targetStr);
-        const base = new URL(baseUrl);
-        if (parsed.origin !== base.origin) return null;
-        const pathAndQuery = `${parsed.pathname}${parsed.search}`;
-        if (!pathAndQuery.startsWith('/auth/v1/') && !pathAndQuery.startsWith('/rest/v1/')) {
-          return null;
-        }
-        return `/api/supabase-proxy?path=${encodeURIComponent(pathAndQuery)}`;
-      } catch {
-        return null;
-      }
-    };
-
-    const proxyUrl = toProxyUrl();
-
-    const invokeProxy = async () => {
-      const proxyRes = await window.fetch(proxyUrl!, init);
-      const ct = (proxyRes.headers.get('content-type') || '').toLowerCase();
-      if (ct.includes('text/html')) {
-        return new Response(
-          JSON.stringify({
-            error: 'API_ROUTING_ERROR',
-            message: 'Backend /api/supabase-proxy returned HTML instead of JSON. Check deployment routing.',
-          }),
-          {
-            status: 502,
-            headers: { 'Content-Type': 'application/json' },
-          }
-        );
-      }
-      return proxyRes;
-    };
-
-    if (preferSameOriginProxy && proxyUrl) {
-      return invokeProxy();
-    }
-
     try {
       return await window.fetch(input, init);
     } catch (err) {
-      if (proxyUrl) {
-        preferSameOriginProxy = true;
-        return invokeProxy();
-      }
       throw err;
     }
   };
