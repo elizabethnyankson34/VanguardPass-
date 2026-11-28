@@ -1,6 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { Factor, Session, User } from '@supabase/supabase-js';
-import { isSupabaseConfigured, supabase } from '../lib/supabaseClient';
+import {
+  getSupabase,
+  hydrateRuntimeSupabaseConfig,
+  isSupabaseConfigured,
+} from '../lib/supabaseClient';
 import type { RoleName, UserProfile } from '../types/domain';
 
 interface AuthContextValue {
@@ -28,6 +32,25 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+function isNetworkFetchError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('failed to fetch') ||
+    lower.includes('fetch') && lower.includes('network') ||
+    lower.includes('load failed') ||
+    lower.includes('networkerror')
+  );
+}
+
+function normalizeAuthErrorMessage(msg: string | undefined, fallback: string): string {
+  if (!msg) return fallback;
+  if (isNetworkFetchError(msg)) {
+    return 'Unable to reach the authentication server. Verify VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY are configured and redeploy.';
+  }
+  return msg;
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
@@ -36,6 +59,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [aal, setAal] = useState<'aal1' | 'aal2'>('aal1');
   const [mfaFactors, setMfaFactors] = useState<Factor[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [supabaseReady, setSupabaseReady] = useState<boolean>(isSupabaseConfigured);
+
+  const ensureClient = useCallback(async () => {
+    let client = getSupabase();
+    if (!client) {
+      const ok = await hydrateRuntimeSupabaseConfig();
+      if (ok) {
+        setSupabaseReady(true);
+        client = getSupabase();
+      }
+    }
+    return client;
+  }, []);
 
   const logAuthActivity = useCallback(
     async (payload: {
@@ -63,7 +99,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const loadUserDetails = useCallback(async (activeSession: Session | null) => {
-    if (!supabase || !activeSession?.user) {
+    const client = getSupabase();
+    if (!client || !activeSession?.user) {
       setProfile(null);
       setRole('user');
       setAal('aal1');
@@ -75,10 +112,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     const [{ data: aalData }, { data: factorsData }, { data: profileData }, { data: roleData }] =
       await Promise.all([
-        supabase.auth.mfa.getAuthenticatorAssuranceLevel(),
-        supabase.auth.mfa.listFactors(),
-        supabase.from('profiles').select('*').eq('id', currentUser.id).maybeSingle(),
-        supabase
+        client.auth.mfa.getAuthenticatorAssuranceLevel(),
+        client.auth.mfa.listFactors(),
+        client.from('profiles').select('*').eq('id', currentUser.id).maybeSingle(),
+        client
           .from('user_roles')
           .select('roles(name, hierarchy_level)')
           .eq('user_id', currentUser.id),
@@ -107,112 +144,241 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshAuthState = useCallback(async () => {
-    if (!supabase) {
+    const client = await ensureClient();
+    if (!client) {
       setLoading(false);
       return;
     }
-    const { data } = await supabase.auth.getSession();
+    const { data } = await client.auth.getSession();
     setSession(data.session);
     setUser(data.session?.user ?? null);
     await loadUserDetails(data.session);
     setLoading(false);
-  }, [loadUserDetails]);
+  }, [ensureClient, loadUserDetails]);
 
   useEffect(() => {
-    if (!supabase) {
-      setLoading(false);
-      return;
-    }
+    let active = true;
+    let unsubscribe: (() => void) | null = null;
 
-    void refreshAuthState();
+    (async () => {
+      const client = await ensureClient();
+      if (!active) return;
 
-    const { data: subscription } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      setSession(nextSession);
-      setUser(nextSession?.user ?? null);
-      void loadUserDetails(nextSession);
-    });
+      if (!client) {
+        setLoading(false);
+        return;
+      }
+
+      setSupabaseReady(true);
+      await refreshAuthState();
+
+      const { data: subscription } = client.auth.onAuthStateChange((_event, nextSession) => {
+        setSession(nextSession);
+        setUser(nextSession?.user ?? null);
+        void loadUserDetails(nextSession);
+      });
+      unsubscribe = () => subscription.subscription.unsubscribe();
+    })();
 
     return () => {
-      subscription.subscription.unsubscribe();
+      active = false;
+      if (unsubscribe) unsubscribe();
     };
-  }, [loadUserDetails, refreshAuthState]);
+  }, [ensureClient, loadUserDetails, refreshAuthState]);
 
   const hasVerifiedTotp = mfaFactors.some((f) => f.status === 'verified');
   const requiresMfaChallenge = Boolean(user && hasVerifiedTotp && aal !== 'aal2');
 
-  const signIn = async (email: string, password: string) => {
-    if (!supabase) {
-      return { error: 'Supabase credentials are not configured in environment variables yet.' };
-    }
+  const finalizeSessionAuth = async (
+    email: string,
+    activeSession: Session,
+    authMethod: 'password' | 'email_otp'
+  ) => {
+    const client = getSupabase();
+    let needsMfa = false;
+    let currentLevel = 'aal1';
 
-    const { data, error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error || !data.session) {
-      await logAuthActivity({
-        email,
-        outcome: 'failed',
-        authMethod: 'password',
-        failureReason: error?.message || 'Invalid credentials',
-      });
-      return { error: error?.message || 'Sign in failed' };
+    if (client) {
+      const { data: aalData } = await client.auth.mfa.getAuthenticatorAssuranceLevel();
+      needsMfa = Boolean(aalData?.nextLevel === 'aal2' && aalData?.currentLevel !== 'aal2');
+      currentLevel = aalData?.currentLevel || 'aal1';
     }
-
-    const { data: aalData } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
-    const needsMfa =
-      aalData?.nextLevel === 'aal2' && aalData?.currentLevel !== 'aal2';
 
     await logAuthActivity({
       email,
       outcome: needsMfa ? 'mfa_challenge' : 'success',
-      authMethod: 'password',
-      aalLevel: aalData?.currentLevel || 'aal1',
-      accessToken: data.session.access_token,
+      authMethod,
+      aalLevel: currentLevel,
+      accessToken: activeSession.access_token,
     });
 
-    await loadUserDetails(data.session);
+    setSession(activeSession);
+    setUser(activeSession.user);
+    await loadUserDetails(activeSession);
     return { requiresMfa: needsMfa };
   };
 
+  const signIn = async (email: string, password: string) => {
+    const client = await ensureClient();
+
+    if (client) {
+      try {
+        const { data, error } = await client.auth.signInWithPassword({ email, password });
+        if (!error && data.session) {
+          return finalizeSessionAuth(email, data.session, 'password');
+        }
+        if (error && !isNetworkFetchError(error.message)) {
+          await logAuthActivity({
+            email,
+            outcome: 'failed',
+            authMethod: 'password',
+            failureReason: error.message,
+          });
+          return { error: error.message };
+        }
+      } catch (err) {
+        if (!isNetworkFetchError(err)) {
+          return { error: err instanceof Error ? err.message : 'Sign in failed' };
+        }
+      }
+    }
+
+    // Same-origin server auth fallback
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      const payload = (await res.json()) as { session?: Session; error?: string; message?: string };
+      if (!res.ok || !payload.session) {
+        const msg = normalizeAuthErrorMessage(payload.error || payload.message, 'Sign in failed');
+        await logAuthActivity({ email, outcome: 'failed', authMethod: 'password', failureReason: msg });
+        return { error: msg };
+      }
+
+      if (client) {
+        await client.auth.setSession({
+          access_token: payload.session.access_token,
+          refresh_token: payload.session.refresh_token,
+        });
+      }
+      return finalizeSessionAuth(email, payload.session, 'password');
+    } catch (err) {
+      return {
+        error: normalizeAuthErrorMessage(
+          err instanceof Error ? err.message : undefined,
+          'Unable to reach authentication service.'
+        ),
+      };
+    }
+  };
+
   const signUp = async (email: string, password: string, fullName: string) => {
-    if (!supabase) {
-      return { error: 'Supabase credentials are not configured in environment variables yet.' };
+    const client = await ensureClient();
+
+    if (client) {
+      try {
+        const { data, error } = await client.auth.signUp({
+          email,
+          password,
+          options: {
+            data: { full_name: fullName },
+            emailRedirectTo: window.location.origin,
+          },
+        });
+        if (!error) {
+          return { emailVerificationSent: !data.session };
+        }
+        if (!isNetworkFetchError(error.message)) {
+          return { error: error.message };
+        }
+      } catch (err) {
+        if (!isNetworkFetchError(err)) {
+          return { error: err instanceof Error ? err.message : 'Registration failed' };
+        }
+      }
     }
 
-    const { data, error } = await supabase.auth.signUp({
-      email,
-      password,
-      options: {
-        data: { full_name: fullName },
-        emailRedirectTo: window.location.origin,
-      },
-    });
-
-    if (error) {
-      return { error: error.message };
+    try {
+      const res = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, fullName, redirectTo: window.location.origin }),
+      });
+      const payload = (await res.json()) as {
+        session?: Session | null;
+        emailVerificationSent?: boolean;
+        error?: string;
+        message?: string;
+      };
+      if (!res.ok) {
+        return {
+          error: normalizeAuthErrorMessage(payload.error || payload.message, 'Registration failed'),
+        };
+      }
+      if (payload.session && client) {
+        await client.auth.setSession({
+          access_token: payload.session.access_token,
+          refresh_token: payload.session.refresh_token,
+        });
+      }
+      return { emailVerificationSent: payload.emailVerificationSent ?? !payload.session };
+    } catch (err) {
+      return {
+        error: normalizeAuthErrorMessage(
+          err instanceof Error ? err.message : undefined,
+          'Unable to complete registration.'
+        ),
+      };
     }
-
-    const verificationNeeded = !data.session;
-    return { emailVerificationSent: verificationNeeded };
   };
 
   const sendEmailOtp = async (email: string, fullName?: string) => {
-    if (!supabase) {
-      return { error: 'Supabase credentials are not configured in environment variables yet.' };
+    const client = await ensureClient();
+
+    if (client) {
+      try {
+        const { error } = await client.auth.signInWithOtp({
+          email,
+          options: {
+            shouldCreateUser: true,
+            emailRedirectTo: window.location.origin,
+            ...(fullName ? { data: { full_name: fullName } } : {}),
+          },
+        });
+        if (!error) return {};
+        if (!isNetworkFetchError(error.message)) {
+          return { error: error.message };
+        }
+      } catch (err) {
+        if (!isNetworkFetchError(err)) {
+          return { error: err instanceof Error ? err.message : 'Unable to send OTP' };
+        }
+      }
     }
 
-    const { error } = await supabase.auth.signInWithOtp({
-      email,
-      options: {
-        shouldCreateUser: true,
-        emailRedirectTo: window.location.origin,
-        ...(fullName ? { data: { full_name: fullName } } : {}),
-      },
-    });
-
-    if (error) {
-      return { error: error.message };
+    try {
+      const res = await fetch('/api/auth/otp/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, fullName, redirectTo: window.location.origin }),
+      });
+      const payload = (await res.json()) as { error?: string; message?: string };
+      if (!res.ok) {
+        return {
+          error: normalizeAuthErrorMessage(payload.error || payload.message, 'Failed to send OTP'),
+        };
+      }
+      return {};
+    } catch (err) {
+      return {
+        error: normalizeAuthErrorMessage(
+          err instanceof Error ? err.message : undefined,
+          'Failed to send OTP'
+        ),
+      };
     }
-
-    return {};
   };
 
   const verifyEmailOtp = async (
@@ -220,45 +386,71 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     token: string,
     type: 'email' | 'signup' = 'email'
   ) => {
-    if (!supabase) {
-      return { error: 'Supabase credentials are not configured in environment variables yet.' };
-    }
-
+    const client = await ensureClient();
     const cleanToken = token.replace(/\s+/g, '');
-    const { data, error } = await supabase.auth.verifyOtp({
-      email,
-      token: cleanToken,
-      type,
-    });
 
-    if (error || !data.session) {
-      await logAuthActivity({
-        email,
-        outcome: 'failed',
-        authMethod: 'email_otp',
-        failureReason: error?.message || 'Invalid or expired OTP code',
-      });
-      return { error: error?.message || 'Invalid or expired OTP code.' };
+    if (client) {
+      try {
+        const { data, error } = await client.auth.verifyOtp({
+          email,
+          token: cleanToken,
+          type,
+        });
+        if (!error && data.session) {
+          return finalizeSessionAuth(email, data.session, 'email_otp');
+        }
+        if (error && !isNetworkFetchError(error.message)) {
+          await logAuthActivity({
+            email,
+            outcome: 'failed',
+            authMethod: 'email_otp',
+            failureReason: error.message,
+          });
+          return { error: error.message };
+        }
+      } catch (err) {
+        if (!isNetworkFetchError(err)) {
+          return { error: err instanceof Error ? err.message : 'OTP verification failed' };
+        }
+      }
     }
 
-    const { data: aalData } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
-    const needsMfa =
-      aalData?.nextLevel === 'aal2' && aalData?.currentLevel !== 'aal2';
+    try {
+      const res = await fetch('/api/auth/otp/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, token: cleanToken, type }),
+      });
+      const payload = (await res.json()) as { session?: Session; error?: string; message?: string };
+      if (!res.ok || !payload.session) {
+        const msg = normalizeAuthErrorMessage(
+          payload.error || payload.message,
+          'Invalid or expired OTP code.'
+        );
+        await logAuthActivity({ email, outcome: 'failed', authMethod: 'email_otp', failureReason: msg });
+        return { error: msg };
+      }
 
-    await logAuthActivity({
-      email,
-      outcome: needsMfa ? 'mfa_challenge' : 'success',
-      authMethod: 'email_otp',
-      aalLevel: aalData?.currentLevel || 'aal1',
-      accessToken: data.session.access_token,
-    });
-
-    await loadUserDetails(data.session);
-    return { requiresMfa: needsMfa };
+      if (client) {
+        await client.auth.setSession({
+          access_token: payload.session.access_token,
+          refresh_token: payload.session.refresh_token,
+        });
+      }
+      return finalizeSessionAuth(email, payload.session, 'email_otp');
+    } catch (err) {
+      return {
+        error: normalizeAuthErrorMessage(
+          err instanceof Error ? err.message : undefined,
+          'Invalid or expired OTP code.'
+        ),
+      };
+    }
   };
 
   const signOut = async () => {
-    if (!supabase) return;
+    const client = getSupabase();
+    if (!client) return;
     if (user?.email && session?.access_token) {
       await logAuthActivity({
         email: user.email,
@@ -268,7 +460,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         accessToken: session.access_token,
       });
     }
-    await supabase.auth.signOut();
+    await client.auth.signOut();
     setUser(null);
     setSession(null);
     setProfile(null);
@@ -278,14 +470,45 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const sendPasswordReset = async (email: string) => {
-    if (!supabase) {
-      return { error: 'Supabase credentials are not configured.' };
+    const client = await ensureClient();
+
+    if (client) {
+      try {
+        const { error } = await client.auth.resetPasswordForEmail(email, {
+          redirectTo: `${window.location.origin}`,
+        });
+        if (!error) return {};
+        if (!isNetworkFetchError(error.message)) {
+          return { error: error.message };
+        }
+      } catch (err) {
+        if (!isNetworkFetchError(err)) {
+          return { error: err instanceof Error ? err.message : 'Password reset failed' };
+        }
+      }
     }
-    const { error } = await supabase.auth.resetPasswordForEmail(email, {
-      redirectTo: `${window.location.origin}`,
-    });
-    if (error) return { error: error.message };
-    return {};
+
+    try {
+      const res = await fetch('/api/auth/reset-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, redirectTo: window.location.origin }),
+      });
+      const payload = (await res.json()) as { error?: string; message?: string };
+      if (!res.ok) {
+        return {
+          error: normalizeAuthErrorMessage(payload.error || payload.message, 'Password reset failed'),
+        };
+      }
+      return {};
+    } catch (err) {
+      return {
+        error: normalizeAuthErrorMessage(
+          err instanceof Error ? err.message : undefined,
+          'Password reset failed'
+        ),
+      };
+    }
   };
 
   return (
@@ -299,7 +522,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         mfaFactors,
         requiresMfaChallenge,
         loading,
-        supabaseReady: isSupabaseConfigured,
+        supabaseReady,
         signIn,
         signUp,
         sendEmailOtp,

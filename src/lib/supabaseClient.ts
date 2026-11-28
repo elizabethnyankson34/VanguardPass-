@@ -1,25 +1,123 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { EventCategory, EventRecord } from '../types/domain';
 
-const rawSupabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
-const supabaseUrl = rawSupabaseUrl.replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
-const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+function cleanEnvValue(val: string | undefined): string {
+  return (val || '').trim().replace(/^["']|["']$/g, '').trim();
+}
+
+function normalizeSupabaseUrl(raw: string): string {
+  return cleanEnvValue(raw).replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
+}
 
 const isPlaceholder = (val: string) =>
   !val || val.includes('your-project-ref') || val.includes('your-supabase-');
 
-export const isSupabaseConfigured =
-  !isPlaceholder(supabaseUrl) && !isPlaceholder(supabaseAnonKey);
+let activeSupabaseUrl = normalizeSupabaseUrl(import.meta.env.VITE_SUPABASE_URL || '');
+let activeSupabaseAnonKey = cleanEnvValue(import.meta.env.VITE_SUPABASE_ANON_KEY || '');
+let preferSameOriginProxy = false;
 
-export const supabase: SupabaseClient | null = isSupabaseConfigured
-  ? createClient(supabaseUrl, supabaseAnonKey, {
-      auth: {
-        autoRefreshToken: true,
-        persistSession: true,
-        detectSessionInUrl: true,
-      },
-    })
-  : null;
+function buildResilientFetch(baseUrl: string): typeof fetch {
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const targetStr =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+        ? input.toString()
+        : input.url;
+
+    const toProxyUrl = (): string | null => {
+      try {
+        const parsed = new URL(targetStr);
+        const base = new URL(baseUrl);
+        if (parsed.origin !== base.origin) return null;
+        const pathAndQuery = `${parsed.pathname}${parsed.search}`;
+        if (!pathAndQuery.startsWith('/auth/v1/') && !pathAndQuery.startsWith('/rest/v1/')) {
+          return null;
+        }
+        return `/api/supabase-proxy?path=${encodeURIComponent(pathAndQuery)}`;
+      } catch {
+        return null;
+      }
+    };
+
+    const proxyUrl = toProxyUrl();
+
+    if (preferSameOriginProxy && proxyUrl) {
+      return window.fetch(proxyUrl, init);
+    }
+
+    try {
+      return await window.fetch(input, init);
+    } catch (err) {
+      if (proxyUrl) {
+        preferSameOriginProxy = true;
+        return window.fetch(proxyUrl, init);
+      }
+      throw err;
+    }
+  };
+}
+
+function createConfiguredClient(url: string, anonKey: string): SupabaseClient | null {
+  if (isPlaceholder(url) || isPlaceholder(anonKey)) return null;
+  return createClient(url, anonKey, {
+    global: {
+      fetch: buildResilientFetch(url),
+    },
+    auth: {
+      autoRefreshToken: true,
+      persistSession: true,
+      detectSessionInUrl: true,
+    },
+  });
+}
+
+export let isSupabaseConfigured =
+  !isPlaceholder(activeSupabaseUrl) && !isPlaceholder(activeSupabaseAnonKey);
+
+export let supabase: SupabaseClient | null = createConfiguredClient(
+  activeSupabaseUrl,
+  activeSupabaseAnonKey
+);
+
+export function getSupabase(): SupabaseClient | null {
+  return supabase;
+}
+
+let hydratePromise: Promise<boolean> | null = null;
+
+export async function hydrateRuntimeSupabaseConfig(): Promise<boolean> {
+  if (supabase && isSupabaseConfigured) return true;
+  if (hydratePromise) return hydratePromise;
+
+  hydratePromise = (async () => {
+    try {
+      const res = await window.fetch('/api/config/public');
+      if (!res.ok) return false;
+      const data = (await res.json()) as {
+        configured?: boolean;
+        supabaseUrl?: string | null;
+        supabaseAnonKey?: string | null;
+      };
+      if (!data.configured || !data.supabaseUrl || !data.supabaseAnonKey) return false;
+
+      activeSupabaseUrl = normalizeSupabaseUrl(data.supabaseUrl);
+      activeSupabaseAnonKey = cleanEnvValue(data.supabaseAnonKey);
+      const client = createConfiguredClient(activeSupabaseUrl, activeSupabaseAnonKey);
+      if (!client) return false;
+
+      supabase = client;
+      isSupabaseConfigured = true;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      hydratePromise = null;
+    }
+  })();
+
+  return hydratePromise;
+}
 
 /**
  * Read-only reference catalog displayed strictly when Supabase credentials

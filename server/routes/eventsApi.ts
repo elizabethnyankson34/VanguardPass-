@@ -1,6 +1,8 @@
 import { Router, type Request, type Response } from 'express';
 import {
+  getSupabaseAdmin,
   getSupabaseForRequest,
+  getSupabasePublicClient,
   requireAuth,
   requireMfaSatisfied,
   requireRoles,
@@ -16,6 +18,41 @@ function getClientMeta(req: Request) {
   const userAgent = (req.headers['user-agent'] as string) || 'unknown';
   return { ip, userAgent };
 }
+
+// Public Event Catalog (server-side PostgreSQL read for reliable hydration)
+eventsRouter.get('/catalog', async (_req: Request, res: Response) => {
+  const client = getSupabaseAdmin() ?? getSupabasePublicClient();
+  if (!client) {
+    res.status(503).json({ error: 'SUPABASE_NOT_CONFIGURED' });
+    return;
+  }
+
+  const [evRes, catRes] = await Promise.all([
+    client
+      .from('events')
+      .select('*, event_categories(*), ticket_types(*)')
+      .eq('status', 'published')
+      .order('starts_at', { ascending: true }),
+    client.from('event_categories').select('*').order('name', { ascending: true }),
+  ]);
+
+  if (evRes.error) {
+    const schemaMissing =
+      evRes.error.code === 'PGRST205' || evRes.error.message?.toLowerCase().includes('schema cache');
+    res.status(schemaMissing ? 404 : 500).json({
+      error: schemaMissing ? 'SCHEMA_MISSING' : 'CATALOG_FETCH_FAILED',
+      code: evRes.error.code || null,
+      message: evRes.error.message,
+    });
+    return;
+  }
+
+  res.json({
+    events: evRes.data || [],
+    categories: catRes.data || [],
+    source: 'database',
+  });
+});
 
 // Create Event (Super Admin, Admin, Event Manager)
 eventsRouter.post(

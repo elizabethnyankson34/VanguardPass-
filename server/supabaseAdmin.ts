@@ -1,11 +1,15 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { Request, Response, NextFunction } from 'express';
 
+function cleanEnvValue(val: string | undefined): string {
+  return (val || '').trim().replace(/^["']|["']$/g, '').trim();
+}
+
 export function getSupabaseConfigStatus() {
-  const rawUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
+  const rawUrl = cleanEnvValue(process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL);
   const url = rawUrl.replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
-  const anonKey = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
-  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const anonKey = cleanEnvValue(process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY);
+  const serviceRoleKey = cleanEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY);
 
   const isPlaceholder = (val: string) =>
     !val || val.includes('your-project-ref') || val.includes('your-supabase-');

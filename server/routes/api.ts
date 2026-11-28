@@ -17,6 +17,7 @@ import {
   getSupabaseAdmin,
   getSupabaseConfigStatus,
   getSupabaseForRequest,
+  getSupabasePublicClient,
   requireAuth,
   requireMfaSatisfied,
   requireRoles,
@@ -95,6 +96,234 @@ apiRouter.get('/supabase/connection', async (_req: Request, res: Response) => {
       message: err instanceof Error ? err.message : 'Supabase connection check failed',
     });
   }
+});
+
+// Public client bootstrap config (strictly public URL + anon key only)
+apiRouter.get('/config/public', (_req: Request, res: Response) => {
+  const cfg = getSupabaseConfigStatus();
+  res.json({
+    configured: cfg.clientConfigured,
+    supabaseUrl: cfg.url || null,
+    supabaseAnonKey: cfg.anonKey || null,
+  });
+});
+
+// Strict same-origin Supabase proxy (/auth/v1/* and /rest/v1/* only)
+apiRouter.all('/supabase-proxy', async (req: Request, res: Response) => {
+  const cfg = getSupabaseConfigStatus();
+  if (!cfg.clientConfigured) {
+    res.status(503).json({
+      error: 'SUPABASE_NOT_CONFIGURED',
+      message: 'Supabase URL and Anon Key are not configured in server environment variables.',
+    });
+    return;
+  }
+
+  const rawPath = typeof req.query.path === 'string' ? req.query.path.trim() : '';
+  if (
+    !rawPath ||
+    (!rawPath.startsWith('/auth/v1/') && !rawPath.startsWith('/rest/v1/')) ||
+    rawPath.includes('..') ||
+    rawPath.startsWith('//')
+  ) {
+    res.status(400).json({ error: 'INVALID_PROXY_PATH', message: 'Only /auth/v1/* and /rest/v1/* paths are permitted.' });
+    return;
+  }
+
+  try {
+    const baseOrigin = new URL(cfg.url).origin;
+    const targetUrl = new URL(rawPath, baseOrigin);
+    if (targetUrl.origin !== baseOrigin) {
+      res.status(403).json({ error: 'FORBIDDEN_PROXY_TARGET' });
+      return;
+    }
+
+    const forwardHeaders: Record<string, string> = {};
+    const allowedReqHeaders = [
+      'authorization',
+      'apikey',
+      'content-type',
+      'accept',
+      'prefer',
+      'range',
+      'x-client-info',
+      'x-supabase-api-version',
+    ];
+    for (const h of allowedReqHeaders) {
+      const val = req.headers[h];
+      if (typeof val === 'string' && val.length > 0) {
+        forwardHeaders[h] = val;
+      }
+    }
+    if (!forwardHeaders.apikey) {
+      forwardHeaders.apikey = cfg.anonKey;
+    }
+
+    const method = req.method.toUpperCase();
+    const hasBody = !['GET', 'HEAD'].includes(method);
+    let bodyPayload: string | undefined;
+    if (hasBody && req.body !== undefined) {
+      bodyPayload = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+      if (!forwardHeaders['content-type']) {
+        forwardHeaders['content-type'] = 'application/json';
+      }
+    }
+
+    const upstream = await fetch(targetUrl.toString(), {
+      method,
+      headers: forwardHeaders,
+      body: bodyPayload,
+    });
+
+    const contentType = upstream.headers.get('content-type');
+    const contentRange = upstream.headers.get('content-range');
+    if (contentType) res.setHeader('Content-Type', contentType);
+    if (contentRange) res.setHeader('Content-Range', contentRange);
+
+    const text = await upstream.text();
+    res.status(upstream.status).send(text);
+  } catch (err) {
+    res.status(502).json({
+      error: 'UPSTREAM_SUPABASE_ERROR',
+      message: err instanceof Error ? err.message : 'Unable to reach Supabase backend',
+    });
+  }
+});
+
+// Direct server-side Supabase Auth endpoints (same-origin resilience)
+apiRouter.post('/auth/login', async (req: Request, res: Response) => {
+  const client = getSupabasePublicClient();
+  if (!client) {
+    res.status(503).json({ error: 'SUPABASE_NOT_CONFIGURED', message: 'Supabase credentials are not configured.' });
+    return;
+  }
+  const { email, password } = req.body || {};
+  if (!email || !password) {
+    res.status(400).json({ error: 'MISSING_CREDENTIALS', message: 'Email and password are required.' });
+    return;
+  }
+
+  const { data, error } = await client.auth.signInWithPassword({
+    email: String(email).trim(),
+    password: String(password),
+  });
+
+  if (error || !data.session) {
+    res.status(401).json({ error: error?.message || 'Invalid login credentials' });
+    return;
+  }
+
+  res.json({ session: data.session, user: data.user });
+});
+
+apiRouter.post('/auth/register', async (req: Request, res: Response) => {
+  const client = getSupabasePublicClient();
+  if (!client) {
+    res.status(503).json({ error: 'SUPABASE_NOT_CONFIGURED', message: 'Supabase credentials are not configured.' });
+    return;
+  }
+  const { email, password, fullName, redirectTo } = req.body || {};
+  if (!email || !password) {
+    res.status(400).json({ error: 'MISSING_FIELDS', message: 'Email and password are required.' });
+    return;
+  }
+
+  const { data, error } = await client.auth.signUp({
+    email: String(email).trim(),
+    password: String(password),
+    options: {
+      data: { full_name: String(fullName || '').trim() },
+      ...(typeof redirectTo === 'string' && redirectTo.startsWith('http') ? { emailRedirectTo: redirectTo } : {}),
+    },
+  });
+
+  if (error) {
+    res.status(400).json({ error: error.message });
+    return;
+  }
+
+  res.json({ user: data.user, session: data.session, emailVerificationSent: !data.session });
+});
+
+apiRouter.post('/auth/otp/send', async (req: Request, res: Response) => {
+  const client = getSupabasePublicClient();
+  if (!client) {
+    res.status(503).json({ error: 'SUPABASE_NOT_CONFIGURED', message: 'Supabase credentials are not configured.' });
+    return;
+  }
+  const { email, fullName, redirectTo } = req.body || {};
+  if (!email) {
+    res.status(400).json({ error: 'EMAIL_REQUIRED', message: 'Email address is required.' });
+    return;
+  }
+
+  const { error } = await client.auth.signInWithOtp({
+    email: String(email).trim(),
+    options: {
+      shouldCreateUser: true,
+      ...(typeof redirectTo === 'string' && redirectTo.startsWith('http') ? { emailRedirectTo: redirectTo } : {}),
+      ...(fullName ? { data: { full_name: String(fullName).trim() } } : {}),
+    },
+  });
+
+  if (error) {
+    res.status(400).json({ error: error.message });
+    return;
+  }
+
+  res.json({ sent: true });
+});
+
+apiRouter.post('/auth/otp/verify', async (req: Request, res: Response) => {
+  const client = getSupabasePublicClient();
+  if (!client) {
+    res.status(503).json({ error: 'SUPABASE_NOT_CONFIGURED', message: 'Supabase credentials are not configured.' });
+    return;
+  }
+  const { email, token, type } = req.body || {};
+  if (!email || !token) {
+    res.status(400).json({ error: 'MISSING_OTP_FIELDS', message: 'Email and OTP code are required.' });
+    return;
+  }
+
+  const otpType = type === 'signup' ? 'signup' : 'email';
+  const { data, error } = await client.auth.verifyOtp({
+    email: String(email).trim(),
+    token: String(token).replace(/\s+/g, ''),
+    type: otpType,
+  });
+
+  if (error || !data.session) {
+    res.status(400).json({ error: error?.message || 'Invalid or expired OTP code.' });
+    return;
+  }
+
+  res.json({ session: data.session, user: data.user });
+});
+
+apiRouter.post('/auth/reset-password', async (req: Request, res: Response) => {
+  const client = getSupabasePublicClient();
+  if (!client) {
+    res.status(503).json({ error: 'SUPABASE_NOT_CONFIGURED', message: 'Supabase credentials are not configured.' });
+    return;
+  }
+  const { email, redirectTo } = req.body || {};
+  if (!email) {
+    res.status(400).json({ error: 'EMAIL_REQUIRED', message: 'Email address is required.' });
+    return;
+  }
+
+  const { error } = await client.auth.resetPasswordForEmail(
+    String(email).trim(),
+    typeof redirectTo === 'string' && redirectTo.startsWith('http') ? { redirectTo } : undefined
+  );
+
+  if (error) {
+    res.status(400).json({ error: error.message });
+    return;
+  }
+
+  res.json({ sent: true });
 });
 
 // -----------------------------------------------------------------------------

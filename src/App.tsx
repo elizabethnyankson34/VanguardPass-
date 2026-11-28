@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { PREVIEW_CATEGORIES, PREVIEW_EVENTS, supabase } from './lib/supabaseClient';
+import {
+  PREVIEW_CATEGORIES,
+  PREVIEW_EVENTS,
+  getSupabase,
+  hydrateRuntimeSupabaseConfig,
+} from './lib/supabaseClient';
 import type { EventCategory, EventRecord } from './types/domain';
 import { EventCatalogPage } from './components/EventCatalogPage';
 import { EventDetailBooking } from './components/EventDetailBooking';
@@ -27,34 +32,70 @@ function VanguardShell() {
   const isPrivilegedRole = role === 'super_admin' || role === 'admin' || role === 'event_manager';
 
   const loadCatalog = useCallback(async () => {
-    if (!supabase) {
-      setEvents(PREVIEW_EVENTS);
-      setCategories(PREVIEW_CATEGORIES);
-      return;
-    }
-
     setLoadingEvents(true);
     try {
-      const [evRes, catRes] = await Promise.all([
-        supabase
-          .from('events')
-          .select('*, event_categories(*), ticket_types(*)')
-          .eq('status', 'published')
-          .order('starts_at', { ascending: true }),
-        supabase.from('event_categories').select('*').order('name', { ascending: true }),
-      ]);
-
-      if (evRes.error && (evRes.error.code === 'PGRST205' || evRes.error.message?.includes('schema cache'))) {
-        setSchemaMissing(true);
-      } else {
-        setSchemaMissing(false);
+      let client = getSupabase();
+      if (!client) {
+        await hydrateRuntimeSupabaseConfig();
+        client = getSupabase();
       }
 
-      if (evRes.data && evRes.data.length > 0) {
-        setEvents(evRes.data as unknown as EventRecord[]);
+      if (client) {
+        try {
+          const [evRes, catRes] = await Promise.all([
+            client
+              .from('events')
+              .select('*, event_categories(*), ticket_types(*)')
+              .eq('status', 'published')
+              .order('starts_at', { ascending: true }),
+            client.from('event_categories').select('*').order('name', { ascending: true }),
+          ]);
+
+          if (evRes.error && (evRes.error.code === 'PGRST205' || evRes.error.message?.includes('schema cache'))) {
+            setSchemaMissing(true);
+            return;
+          }
+
+          if (!evRes.error && evRes.data) {
+            setSchemaMissing(false);
+            if (evRes.data.length > 0) {
+              setEvents(evRes.data as unknown as EventRecord[]);
+            }
+            if (catRes.data && catRes.data.length > 0) {
+              setCategories(catRes.data as unknown as EventCategory[]);
+            }
+            return;
+          }
+        } catch {
+          // Fall through to server-side /api/catalog
+        }
       }
-      if (catRes.data && catRes.data.length > 0) {
-        setCategories(catRes.data as unknown as EventCategory[]);
+
+      // Same-origin server PostgreSQL catalog fallback
+      try {
+        const res = await fetch('/api/catalog');
+        if (res.status === 404) {
+          const errData = (await res.json()) as { error?: string };
+          if (errData.error === 'SCHEMA_MISSING') {
+            setSchemaMissing(true);
+            return;
+          }
+        }
+        if (res.ok) {
+          const data = (await res.json()) as {
+            events?: EventRecord[];
+            categories?: EventCategory[];
+          };
+          setSchemaMissing(false);
+          if (data.events && data.events.length > 0) {
+            setEvents(data.events);
+          }
+          if (data.categories && data.categories.length > 0) {
+            setCategories(data.categories);
+          }
+        }
+      } catch {
+        // Keep preview catalog if both client and server endpoints are unavailable
       }
     } finally {
       setLoadingEvents(false);
