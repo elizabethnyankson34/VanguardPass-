@@ -4,6 +4,7 @@ import {
   getSupabase,
   hydrateRuntimeSupabaseConfig,
   isSupabaseConfigured,
+  safeJsonResponse,
 } from '../lib/supabaseClient';
 import type { RoleName, UserProfile } from '../types/domain';
 
@@ -250,8 +251,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password }),
       });
-      const payload = (await res.json()) as { session?: Session; error?: string; message?: string };
-      if (!res.ok || !payload.session) {
+      const parsed = await safeJsonResponse<{ session?: Session; error?: string; message?: string }>(res);
+      if (parsed.isHtml) {
+        return {
+          error:
+            'Authentication API route returned HTML instead of JSON. Ensure VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY are set in Vercel and redeploy.',
+        };
+      }
+      const payload = parsed.data || {};
+      if (!parsed.ok || !payload.session) {
         const msg = normalizeAuthErrorMessage(payload.error || payload.message, 'Sign in failed');
         await logAuthActivity({ email, outcome: 'failed', authMethod: 'password', failureReason: msg });
         return { error: msg };
@@ -306,13 +314,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password, fullName, redirectTo: window.location.origin }),
       });
-      const payload = (await res.json()) as {
+      const parsed = await safeJsonResponse<{
         session?: Session | null;
         emailVerificationSent?: boolean;
         error?: string;
         message?: string;
-      };
-      if (!res.ok) {
+      }>(res);
+      if (parsed.isHtml) {
+        return {
+          error:
+            'Registration API route returned HTML instead of JSON. Ensure VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY are set in Vercel and redeploy.',
+        };
+      }
+      const payload = parsed.data || {};
+      if (!parsed.ok) {
         return {
           error: normalizeAuthErrorMessage(payload.error || payload.message, 'Registration failed'),
         };
@@ -364,8 +379,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, fullName, redirectTo: window.location.origin }),
       });
-      const payload = (await res.json()) as { error?: string; message?: string };
-      if (!res.ok) {
+      const parsed = await safeJsonResponse<{ error?: string; message?: string }>(res);
+      if (parsed.isHtml) {
+        return { error: 'OTP API route returned HTML instead of JSON. Check Vercel api/index.ts deployment.' };
+      }
+      const payload = parsed.data || {};
+      if (!parsed.ok) {
         return {
           error: normalizeAuthErrorMessage(payload.error || payload.message, 'Failed to send OTP'),
         };
@@ -421,8 +440,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, token: cleanToken, type }),
       });
-      const payload = (await res.json()) as { session?: Session; error?: string; message?: string };
-      if (!res.ok || !payload.session) {
+      const parsed = await safeJsonResponse<{ session?: Session; error?: string; message?: string }>(res);
+      if (parsed.isHtml) {
+        return { error: 'OTP verification API returned HTML instead of JSON. Check Vercel deployment.' };
+      }
+      const payload = parsed.data || {};
+      if (!parsed.ok || !payload.session) {
         const msg = normalizeAuthErrorMessage(
           payload.error || payload.message,
           'Invalid or expired OTP code.'
@@ -494,8 +517,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, redirectTo: window.location.origin }),
       });
-      const payload = (await res.json()) as { error?: string; message?: string };
-      if (!res.ok) {
+      const parsed = await safeJsonResponse<{ error?: string; message?: string }>(res);
+      if (parsed.isHtml) {
+        return { error: 'Password reset API returned HTML instead of JSON. Check Vercel deployment.' };
+      }
+      const payload = parsed.data || {};
+      if (!parsed.ok) {
         return {
           error: normalizeAuthErrorMessage(payload.error || payload.message, 'Password reset failed'),
         };

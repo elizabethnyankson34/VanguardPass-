@@ -42,8 +42,26 @@ function buildResilientFetch(baseUrl: string): typeof fetch {
 
     const proxyUrl = toProxyUrl();
 
+    const invokeProxy = async () => {
+      const proxyRes = await window.fetch(proxyUrl!, init);
+      const ct = (proxyRes.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('text/html')) {
+        return new Response(
+          JSON.stringify({
+            error: 'API_ROUTING_ERROR',
+            message: 'Backend /api/supabase-proxy returned HTML instead of JSON. Check deployment routing.',
+          }),
+          {
+            status: 502,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
+      }
+      return proxyRes;
+    };
+
     if (preferSameOriginProxy && proxyUrl) {
-      return window.fetch(proxyUrl, init);
+      return invokeProxy();
     }
 
     try {
@@ -51,11 +69,26 @@ function buildResilientFetch(baseUrl: string): typeof fetch {
     } catch (err) {
       if (proxyUrl) {
         preferSameOriginProxy = true;
-        return window.fetch(proxyUrl, init);
+        return invokeProxy();
       }
       throw err;
     }
   };
+}
+
+export async function safeJsonResponse<T = Record<string, unknown>>(
+  res: Response
+): Promise<{ ok: boolean; status: number; data: T | null; isHtml: boolean }> {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  const text = await res.text();
+  if (ct.includes('text/html') || text.trimStart().startsWith('<')) {
+    return { ok: false, status: res.status, data: null, isHtml: true };
+  }
+  try {
+    return { ok: res.ok, status: res.status, data: JSON.parse(text) as T, isHtml: false };
+  } catch {
+    return { ok: false, status: res.status, data: null, isHtml: false };
+  }
 }
 
 function createConfiguredClient(url: string, anonKey: string): SupabaseClient | null {
@@ -93,16 +126,17 @@ export async function hydrateRuntimeSupabaseConfig(): Promise<boolean> {
   hydratePromise = (async () => {
     try {
       const res = await window.fetch('/api/config/public');
-      if (!res.ok) return false;
-      const data = (await res.json()) as {
+      const parsed = await safeJsonResponse<{
         configured?: boolean;
         supabaseUrl?: string | null;
         supabaseAnonKey?: string | null;
-      };
-      if (!data.configured || !data.supabaseUrl || !data.supabaseAnonKey) return false;
+      }>(res);
+      if (!parsed.ok || !parsed.data?.configured || !parsed.data.supabaseUrl || !parsed.data.supabaseAnonKey) {
+        return false;
+      }
 
-      activeSupabaseUrl = normalizeSupabaseUrl(data.supabaseUrl);
-      activeSupabaseAnonKey = cleanEnvValue(data.supabaseAnonKey);
+      activeSupabaseUrl = normalizeSupabaseUrl(parsed.data.supabaseUrl);
+      activeSupabaseAnonKey = cleanEnvValue(parsed.data.supabaseAnonKey);
       const client = createConfiguredClient(activeSupabaseUrl, activeSupabaseAnonKey);
       if (!client) return false;
 

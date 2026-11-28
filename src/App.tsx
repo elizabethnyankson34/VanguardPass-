@@ -5,6 +5,7 @@ import {
   PREVIEW_EVENTS,
   getSupabase,
   hydrateRuntimeSupabaseConfig,
+  safeJsonResponse,
 } from './lib/supabaseClient';
 import type { EventCategory, EventRecord } from './types/domain';
 import { EventCatalogPage } from './components/EventCatalogPage';
@@ -74,24 +75,22 @@ function VanguardShell() {
       // Same-origin server PostgreSQL catalog fallback
       try {
         const res = await fetch('/api/catalog');
-        if (res.status === 404) {
-          const errData = (await res.json()) as { error?: string };
-          if (errData.error === 'SCHEMA_MISSING') {
-            setSchemaMissing(true);
-            return;
-          }
+        const parsed = await safeJsonResponse<{
+          error?: string;
+          events?: EventRecord[];
+          categories?: EventCategory[];
+        }>(res);
+        if (res.status === 404 && parsed.data?.error === 'SCHEMA_MISSING') {
+          setSchemaMissing(true);
+          return;
         }
-        if (res.ok) {
-          const data = (await res.json()) as {
-            events?: EventRecord[];
-            categories?: EventCategory[];
-          };
+        if (parsed.ok && parsed.data) {
           setSchemaMissing(false);
-          if (data.events && data.events.length > 0) {
-            setEvents(data.events);
+          if (parsed.data.events && parsed.data.events.length > 0) {
+            setEvents(parsed.data.events);
           }
-          if (data.categories && data.categories.length > 0) {
-            setCategories(data.categories);
+          if (parsed.data.categories && parsed.data.categories.length > 0) {
+            setCategories(parsed.data.categories);
           }
         }
       } catch {
@@ -111,13 +110,17 @@ function VanguardShell() {
     setConnectionStatusMsg(null);
     try {
       const res = await fetch('/api/supabase/connection');
-      const data = (await res.json()) as {
+      const parsed = await safeJsonResponse<{
         connected?: boolean;
         schemaDeployed?: boolean;
         message?: string;
-      };
-      setConnectionStatusMsg(data.message || 'Checked Supabase database connection.');
-      if (data.schemaDeployed) {
+      }>(res);
+      if (parsed.isHtml) {
+        setConnectionStatusMsg('Backend /api route returned HTML instead of JSON. Check Vercel api/index.ts deployment.');
+        return;
+      }
+      setConnectionStatusMsg(parsed.data?.message || 'Checked Supabase database connection.');
+      if (parsed.data?.schemaDeployed) {
         setSchemaMissing(false);
         await loadCatalog();
       }
